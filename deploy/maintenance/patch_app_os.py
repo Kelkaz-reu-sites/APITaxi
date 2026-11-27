@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Activate the three CI-validated APT-patched applications, with rollback.
+"""Activate the three validated application images, with rollback.
 
 PostgreSQL, Redis, volumes and schemas are never recreated by this operation.
 """
@@ -10,16 +10,15 @@ import fcntl
 import json
 import os
 import re
-import urllib.request
 from pathlib import Path
 
 import patch_pg17_os as guards
 import cutover_postgres
 
 PREVIOUS = {
-    "taxi-web": "sha256:f9554b2a7dc781322d4cf251f1f26e7d982f2e4e7660251ae1359a26e315b48a",
-    "taxi-worker": "sha256:452d657d2d4b81034cb511ae82650d85bafb1495427fc2eab5cb909d40a7f794",
-    "taxi-beat": "sha256:b3a7da5e20a877670880d97d73eaf11ec89aed52bbcb412f1be166058758fcf8",
+    "taxi-web": "sha256:3f80927868a3be45912c02c39f8359e610ae4b1ce3e11378192f1b339be0ee6b",
+    "taxi-worker": "sha256:48a7bea60aaeaff7d1ef834b325d48472b9fd040f441342a8571d9534e6e9ee7",
+    "taxi-beat": "sha256:cad3ed84d9a734a7422a0adf37ee8915ddb7cf646ffc9d43fb84ccba1d998e42",
 }
 
 
@@ -36,7 +35,7 @@ def validate_image(info, image_id, sha):
         raise ValueError("The image must be built from the exact validated source")
 
 
-def activate(sha, ci_run, images):
+def activate(sha, ci_run, images, manual_proof, manual_digest):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("An exact source SHA is required")
     os.chdir(guards.ROOT)
@@ -44,11 +43,7 @@ def activate(sha, ci_run, images):
     os.environ["REZO_TAXI_CORE_IMAGE_TAG"] = "8827452"
     with Path("/tmp/rezo-production-deploy.lock").open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with urllib.request.urlopen(
-            f"https://api.github.com/repos/Kelkaz-reu-sites/APITaxi/actions/runs/{ci_run}",
-            timeout=30,
-        ) as response:
-            guards.validate_ci(json.load(response), sha)
+        guards.validate_release(sha, ci_run, manual_proof, manual_digest)
         if guards.git("rev-parse", "HEAD") != sha or guards.git(
             "diff", "--name-only", "HEAD"
         ):
@@ -119,7 +114,7 @@ def activate(sha, ci_run, images):
                 "image",
                 "tag",
                 PREVIOUS[service],
-                f"rezo-{service}:rollback-20261105",
+                f"rezo-{service}:{guards.ROLLBACK_TAG}",
             )
         guards.command(
             "docker",
@@ -193,13 +188,12 @@ def activate(sha, ci_run, images):
                 *guards.WRITERS,
             )
             raise
-        state = Path("/var/backups/rezo-taxi-core/os-patch-20261105")
-        state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (state / "application-receipt.json").write_text(
+        (guards.STATE / "application-receipt.json").write_text(
             json.dumps(
                 {
                     "source_sha": sha,
                     "ci_run": ci_run,
+                    "manual_validation_sha256": manual_digest,
                     "images": images,
                     "previous_images": PREVIOUS,
                     "database_image_id": guards.CANDIDATE,
@@ -216,7 +210,7 @@ def activate(sha, ci_run, images):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--ci-run", type=int, required=True)
+    guards.add_validation_arguments(parser)
     for service in ("web", "worker", "beat"):
         parser.add_argument(f"--{service}-image", required=True)
     args = parser.parse_args()
@@ -231,4 +225,6 @@ if __name__ == "__main__":
             "taxi-worker": args.worker_image,
             "taxi-beat": args.beat_image,
         },
+        args.manual_validation_proof,
+        args.manual_validation_sha256,
     )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the reviewed APT-only PG17 image with the existing data volume.
+"""Apply the reviewed PG17 image with the existing data volume.
 
 No migration, restore or volume creation/deletion is performed. An activation
 failure returns to the previous engine-identical image on the SAME data volume.
@@ -20,12 +20,14 @@ from pathlib import Path
 import cutover_postgres
 
 ROOT = Path("/opt/rezo-taxi-core")
-BASE = "19174e25258457a6d813b8dd5fce4f3d07bfc301"
-SOURCE = "sha256:c71149e092dfa75876bbb7d9c5bc5ca8fd40c7d6b6ce24f7de63d0b279ff721c"
-CANDIDATE = "sha256:2efc3ece4a7ac579c53c04f7fc68cd065e91c531032df543b9303e7ec09c327c"
+BASE = "45a5ba46b04a81782d3064ace947c70053b63c56"
+SOURCE = "sha256:2efc3ece4a7ac579c53c04f7fc68cd065e91c531032df543b9303e7ec09c327c"
+CANDIDATE = "sha256:43dd7b5273b3c4b2631de89a4df6202fdddc895746b164b927591d24c2856b27"
 VOLUME = "rezo-taxi-core_taxi-postgres-17-data"
 DATABASE = "rezo-taxi-core-taxi-postgres-1"
 WRITERS = ("taxi-web", "taxi-worker", "taxi-beat")
+STATE = Path("/var/backups/rezo-taxi-core/dependency-patch-20261127")
+ROLLBACK_TAG = "rollback-20261127"
 COMPOSE = [
     "docker",
     "compose",
@@ -70,6 +72,35 @@ def validate_ci(run, sha):
 def validate_compose(before, after):
     if before.count(SOURCE) != 1 or after != before.replace(SOURCE, CANDIDATE, 1):
         raise ValueError("The Compose change must only replace the reviewed PG17 image")
+
+
+def add_validation_arguments(parser):
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--ci-run", type=int)
+    group.add_argument("--manual-validation-proof", type=Path)
+    parser.add_argument("--manual-validation-sha256")
+
+
+def validate_release(sha, ci_run, manual_proof, manual_digest):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("An exact source SHA is required")
+    if manual_proof is None:
+        if not ci_run or manual_digest is not None:
+            raise ValueError("Supply a complete GitHub or manual validation")
+        with urllib.request.urlopen(
+            f"https://api.github.com/repos/Kelkaz-reu-sites/APITaxi/actions/runs/{ci_run}",
+            timeout=30,
+        ) as response:
+            validate_ci(json.load(response), sha)
+        return
+    expected = Path("/var/backups/rezo-taxi-core/manual-validation") / sha
+    if (
+        ci_run is not None
+        or manual_proof != expected / "manual-validation.json"
+        or not re.fullmatch(r"[0-9a-f]{64}", manual_digest or "")
+    ):
+        raise ValueError("The exact operator validation and its digest are required")
+    cutover_postgres.verify_manual_validation(manual_proof, manual_digest, sha)
 
 
 def validate_backup(root, basename, expected_digest, now):
@@ -141,7 +172,7 @@ def data_fingerprint():
     return hashlib.sha256(("\n".join(tables) + "\n").encode()).hexdigest()
 
 
-def patch(sha, ci_run, backup, digest):
+def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(
         r"[0-9a-f]{64}", digest
     ):
@@ -151,11 +182,7 @@ def patch(sha, ci_run, backup, digest):
     # Linux protected_regular does not reject root's access in sticky /tmp.
     with Path("/tmp/rezo-production-deploy.lock").open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with urllib.request.urlopen(
-            f"https://api.github.com/repos/Kelkaz-reu-sites/APITaxi/actions/runs/{ci_run}",
-            timeout=30,
-        ) as response:
-            validate_ci(json.load(response), sha)
+        validate_release(sha, ci_run, manual_proof, manual_digest)
         if git("diff", "--name-only", "HEAD"):
             raise ValueError("Tracked production changes require review")
         git("fetch", "origin", "rezo/internal-service-base")
@@ -173,6 +200,7 @@ def patch(sha, ci_run, backup, digest):
                 in {
                     "docker-compose.production.yml",
                     "Dockerfile",
+                    "requirements.lock",
                     "deploy/maintenance/patch_app_os.py",
                     "deploy/maintenance/test_patch_app_os.py",
                     "deploy/maintenance/Dockerfile.pg17-ca",
@@ -190,6 +218,16 @@ def patch(sha, ci_run, backup, digest):
             backup,
             digest,
             dt.datetime.now(dt.UTC),
+        )
+        previous_sha = git("rev-parse", "HEAD")
+        archive = cutover_postgres.BACKUP_DIRECTORY / backup
+        cutover_postgres.verify_backup(
+            archive.with_name(archive.name + ".json"),
+            digest,
+            cutover_postgres.inspect(DATABASE),
+            cutover_postgres.inspect(cutover_postgres.WEB),
+            previous_sha,
+            archive.with_name(archive.name + ".operator-pc.json"),
         )
         if inspect_database() != SOURCE:
             raise ValueError(
@@ -246,14 +284,13 @@ def patch(sha, ci_run, backup, digest):
                 raise ValueError(
                     "Writers must be healthy before this maintenance starts"
                 )
-        git("reset", "--hard", sha)
-        command("docker", "image", "tag", SOURCE, "rezo-taxi-pg17:rollback-20261105")
-        state = Path("/var/backups/rezo-taxi-core/os-patch-20261105")
-        state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".activation-", dir=state) as temporary:
+        command("docker", "image", "tag", SOURCE, f"rezo-taxi-pg17:{ROLLBACK_TAG}")
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".activation-", dir=STATE) as temporary:
             rollback = Path(temporary) / "rollback.yml"
             rollback.write_text(f"services:\n  taxi-postgres:\n    image: {SOURCE}\n")
             switched = False
+            git("merge", "--ff-only", sha)
             try:
                 command(*COMPOSE, "stop", "-t", "60", *WRITERS)
                 before = data_fingerprint()
@@ -300,11 +337,13 @@ def patch(sha, ci_run, backup, digest):
                         "180",
                         "taxi-postgres",
                     )
+                git("reset", "--keep", previous_sha)
                 command(*COMPOSE, "start", *WRITERS)
                 raise
         receipt = {
             "source_sha": sha,
             "ci_run": ci_run,
+            "manual_validation_sha256": manual_digest,
             "image_id": CANDIDATE,
             "previous_image_id": SOURCE,
             "data_volume": VOLUME,
@@ -314,18 +353,25 @@ def patch(sha, ci_run, backup, digest):
             "runtime_checks_passed": True,
             "completed_at": dt.datetime.now(dt.UTC).isoformat(),
         }
-        (state / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (STATE / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print("PG17_OS_PATCH_DEPLOYED=" + sha, flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--ci-run", type=int, required=True)
+    add_validation_arguments(parser)
     parser.add_argument("--backup", required=True)
     parser.add_argument("--backup-sha256", required=True)
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("Use the reviewed sudo -n operation on the REZO VPS only")
     os.umask(0o077)
-    patch(args.source_sha, args.ci_run, args.backup, args.backup_sha256)
+    patch(
+        args.source_sha,
+        args.ci_run,
+        args.backup,
+        args.backup_sha256,
+        args.manual_validation_proof,
+        args.manual_validation_sha256,
+    )

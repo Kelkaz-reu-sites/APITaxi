@@ -1,5 +1,29 @@
 # PostgreSQL et TimescaleDB — migration réalisée et preuves
 
+## Correctifs du 27 novembre 2026
+
+Les trois services applicatifs utilisent le verrou avec `dnspython 2.9.2`.
+Les utilitaires pgBackRest exporter, PgBouncer exporter et yq sont reconstruits
+avec `golang.org/x/net v0.62.0`. Le candidat conserve les empreintes de
+PostgreSQL 17.11, TimescaleDB 2.31.0 et PostGIS 3.6.4. Compose épingle
+l’image construite sur le VPS par son identifiant immuable.
+
+La livraison manuelle utilise `operator_migration_proof.py validate` depuis le
+poste opérateur. Installer le reçu et ses journaux selon la procédure de
+[validation locale](#validation-locale-si-les-crédits-github-sont-épuisés).
+Les deux installateurs acceptent `--manual-validation-proof` et
+`--manual-validation-sha256` pour ce même commit. Ils vérifient les empreintes
+des journaux et du workflow. Les images des trois services applicatifs portent
+le SHA de la source et passent chacune le scan HIGH/CRITICAL.
+
+Créer une sauvegarde complète avec le wrapper du VPS et publier le reçu de
+copie avec `operator_migration_proof.py copy-backup --publish`. Restaurer cette
+sauvegarde dans un PostgreSQL isolé utilisant l’image candidate. Vérifier les
+tables et extensions restaurées, puis exécuter `patch_pg17_os.py` et enfin
+`patch_app_os.py`. Le volume de production est
+`rezo-taxi-core_taxi-postgres-17-data`. Les deux reçus sont conservés sous
+`/var/backups/rezo-taxi-core/dependency-patch-20261127/`.
+
 ## Correctif APT du 5 novembre 2026 — reçu
 
 Le scan intégral a détecté `CVE-2026-109518` dans APT : les trois applications
