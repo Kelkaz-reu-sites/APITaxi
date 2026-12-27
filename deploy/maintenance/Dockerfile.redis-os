@@ -1,0 +1,4 @@
+# Production Redis 7.4.11, with the Alpine 3.21 BusyBox security update only.
+FROM redis:7.4-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541
+RUN apk add --no-cache --upgrade 'busybox>=1.37.0-r15' 'busybox-binsh>=1.37.0-r15' 'ssl_client>=1.37.0-r15' \
+ && echo 'ecf501301a5791a291eaa57790de60b84afe8efd32481d88e12bf0040fae749e  /usr/local/bin/redis-server' | sha256sum -c -

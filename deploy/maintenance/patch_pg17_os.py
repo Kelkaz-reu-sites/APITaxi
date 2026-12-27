@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Apply the reviewed PG17 image with the existing data volume.
+"""Apply the reviewed PG17 and Redis images on the existing data volumes.
 
 No migration, restore or volume creation/deletion is performed. An activation
-failure returns to the previous engine-identical image on the SAME data volume.
+failure returns to the previous engine-identical images on the SAME data volumes.
 """
 
 import argparse
@@ -20,14 +20,20 @@ from pathlib import Path
 import cutover_postgres
 
 ROOT = Path("/opt/rezo-taxi-core")
-BASE = "45a5ba46b04a81782d3064ace947c70053b63c56"
-SOURCE = "sha256:2efc3ece4a7ac579c53c04f7fc68cd065e91c531032df543b9303e7ec09c327c"
-CANDIDATE = "sha256:43dd7b5273b3c4b2631de89a4df6202fdddc895746b164b927591d24c2856b27"
+BASE = "60923a360ffc29766972e4175588df36b8222c3a"
+SOURCE = "sha256:43dd7b5273b3c4b2631de89a4df6202fdddc895746b164b927591d24c2856b27"
+CANDIDATE = "sha256:fa555157421b9ac6473862a9972a3fc8ebfb11734b14e696fecbd2dc4bb946c1"
+REDIS = "rezo-taxi-core-taxi-redis-1"
+REDIS_SOURCE = "sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541"
+REDIS_CANDIDATE = (
+    "sha256:d941dbfe10560bf1307e01c9236109648af11b4b20be2c2a74a7f5ee4d646659"
+)
+REDIS_VOLUME = "rezo-taxi-core_taxi-redis-data"
 VOLUME = "rezo-taxi-core_taxi-postgres-17-data"
 DATABASE = "rezo-taxi-core-taxi-postgres-1"
 WRITERS = ("taxi-web", "taxi-worker", "taxi-beat")
-STATE = Path("/var/backups/rezo-taxi-core/dependency-patch-20261127")
-ROLLBACK_TAG = "rollback-20261127"
+STATE = Path("/var/backups/rezo-taxi-core/dependency-patch-20261227")
+ROLLBACK_TAG = "rollback-20261227"
 COMPOSE = [
     "docker",
     "compose",
@@ -70,8 +76,18 @@ def validate_ci(run, sha):
 
 
 def validate_compose(before, after):
-    if before.count(SOURCE) != 1 or after != before.replace(SOURCE, CANDIDATE, 1):
-        raise ValueError("The Compose change must only replace the reviewed PG17 image")
+    old_redis = "image: redis:7.4-alpine"
+    if (
+        before.count(SOURCE) != 1
+        or before.count(old_redis) != 1
+        or after
+        != before.replace(SOURCE, CANDIDATE).replace(
+            old_redis, f"image: {REDIS_CANDIDATE}"
+        )
+    ):
+        raise ValueError(
+            "Only the reviewed PG17 and Redis image replacements are allowed"
+        )
 
 
 def add_validation_arguments(parser):
@@ -148,6 +164,111 @@ def inspect_database():
     return info["image"]
 
 
+def inspect_redis(expected):
+    info = cutover_postgres.inspect(REDIS)
+    mounts = [m for m in info["Mounts"] if m["Destination"] == "/data"]
+    if (
+        info["Image"] != expected
+        or info["State"]["Health"]["Status"] != "healthy"
+        or len(mounts) != 1
+        or mounts[0].get("Type") != "volume"
+        or mounts[0].get("Name") != REDIS_VOLUME
+    ):
+        raise ValueError("Redis image, health or existing volume mismatch")
+    info = redis("INFO", "persistence").splitlines()
+    if not {"aof_enabled:1", "aof_last_write_status:ok"}.issubset(info):
+        raise ValueError("Redis AOF must be enabled and healthy")
+
+
+def redis(*args):
+    return command("docker", "exec", REDIS, "redis-cli", "-e", "--raw", *args)
+
+
+def redis_inventory():
+    # Bound this one-off check to the small Taxi instance. No keys or values
+    # leave Redis. Absolute expirations let us distinguish normal TTL expiry.
+    script = """
+    if redis.call('DBSIZE') > 10000 then return redis.error_reply('too large') end
+    local rows = {}
+    for _, key in ipairs(redis.call('KEYS', '*')) do
+        local dump = redis.call('DUMP', key)
+        if dump then
+            local expiry = redis.call('PEXPIRETIME', key)
+            table.insert(rows, redis.sha1hex(key)..':'..redis.sha1hex(dump)..':'..expiry)
+        end
+    end
+    return rows
+    """
+    rows = {}
+    databases = re.findall(r"^db(\d+):", redis("INFO", "keyspace"), re.MULTILINE)
+    if not databases:
+        raise ValueError("Empty Redis keyspace before or after restart")
+    for database in databases:
+        output = redis("-n", database, "EVAL_RO", script, "0")
+        for row in output.splitlines():
+            if not re.fullmatch(r"[a-f0-9]{40}:[a-f0-9]{40}:(-1|\d+)", row):
+                raise ValueError("Invalid Redis fingerprint")
+            key, value, expires = row.split(":")
+            rows[(database, key)] = (value, int(expires))
+    if not rows:
+        raise ValueError("No Redis fingerprints")
+    return rows
+
+
+def verify_redis_inventory(before, after, now_ms):
+    def live(rows):
+        return {k: v for k, v in rows.items() if v[1] == -1 or v[1] > now_ms}
+
+    if live(before) != live(after):
+        raise ValueError("Redis data changed beyond expected key expiration")
+
+
+def check_idle():
+    count = command(
+        "docker",
+        "exec",
+        "-u",
+        "postgres",
+        DATABASE,
+        "psql",
+        "-XAtw",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        "apitaxi",
+        "-d",
+        "apitaxi",
+        "-c",
+        "SELECT count(*) FROM hail WHERE status IS NULL OR status NOT IN "
+        "('failure','declined_by_taxi','incident_taxi','timeout_taxi',"
+        "'declined_by_customer','incident_customer','timeout_customer',"
+        "'timeout_accepted_by_customer','finished')",
+    )
+    if count != "0":
+        raise ValueError("Wait for active taxi requests to finish")
+
+
+def scan_image(image):
+    command(
+        "trivy",
+        "image",
+        "--quiet",
+        "--timeout",
+        "10m",
+        "--scanners",
+        "vuln",
+        "--severity",
+        "HIGH,CRITICAL",
+        "--ignorefile",
+        "/dev/null",
+        "--config",
+        "/dev/null",
+        "--exit-code",
+        "10",
+        image,
+    )
+
+
 def data_fingerprint():
     evidence = command(
         "docker",
@@ -199,11 +320,8 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
                 or path
                 in {
                     "docker-compose.production.yml",
-                    "Dockerfile",
-                    "requirements.lock",
-                    "deploy/maintenance/patch_app_os.py",
-                    "deploy/maintenance/test_patch_app_os.py",
                     "deploy/maintenance/Dockerfile.pg17-ca",
+                    "deploy/maintenance/Dockerfile.redis-os",
                     "deploy/maintenance/patch_pg17_os.py",
                     "deploy/maintenance/test_patch_pg17_os.py",
                 }
@@ -244,56 +362,68 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
             CANDIDATE,
             *ENGINES,
         )
-        if (
-            dict(
-                (path, value)
-                for value, path in (line.split() for line in hashes.splitlines())
-            )
-            != ENGINES
-        ):
+        if {
+            path: value
+            for value, path in (line.split() for line in hashes.splitlines())
+        } != ENGINES:
             raise ValueError("PostgreSQL or extension engine bytes changed")
-        command(
-            "trivy",
-            "image",
-            "--quiet",
-            "--timeout",
-            "10m",
-            "--scanners",
-            "vuln",
-            "--severity",
-            "HIGH,CRITICAL",
-            "--ignorefile",
-            "/dev/null",
-            "--config",
-            "/dev/null",
-            "--exit-code",
-            "10",
-            CANDIDATE,
-        )
+        inspect_redis(REDIS_SOURCE)
+        for image in (REDIS_SOURCE, REDIS_CANDIDATE):
+            fingerprint = command(
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--entrypoint",
+                "sha256sum",
+                image,
+                "/usr/local/bin/redis-server",
+            )
+            if (
+                fingerprint.split()[0]
+                != "ecf501301a5791a291eaa57790de60b84afe8efd32481d88e12bf0040fae749e"
+            ):
+                raise ValueError("Redis engine bytes changed")
+        scan_image(CANDIDATE)
+        scan_image(REDIS_CANDIDATE)
         for service in WRITERS:
             if (
                 command(
                     "docker",
                     "inspect",
                     "--format",
-                    "{{.State.Running}}",
+                    "{{.State.Health.Status}}",
                     f"rezo-taxi-core-{service}-1",
                 )
-                != "true"
+                != "healthy"
             ):
                 raise ValueError(
                     "Writers must be healthy before this maintenance starts"
                 )
+        check_idle()
+        command(
+            "docker", "image", "tag", REDIS_SOURCE, f"rezo-taxi-redis:{ROLLBACK_TAG}"
+        )
         command("docker", "image", "tag", SOURCE, f"rezo-taxi-pg17:{ROLLBACK_TAG}")
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".activation-", dir=STATE) as temporary:
             rollback = Path(temporary) / "rollback.yml"
-            rollback.write_text(f"services:\n  taxi-postgres:\n    image: {SOURCE}\n")
+            rollback.write_text(
+                f"services:\n  taxi-postgres:\n    image: {SOURCE}\n"
+                f"  taxi-redis:\n    image: {REDIS_SOURCE}\n"
+            )
             switched = False
             git("merge", "--ff-only", sha)
             try:
                 command(*COMPOSE, "stop", "-t", "60", *WRITERS)
+                check_idle()
                 before = data_fingerprint()
+                inspect_redis(REDIS_SOURCE)
+                if redis("SAVE") != "OK":
+                    raise ValueError("Redis snapshot failed")
+                command("docker", "exec", REDIS, "redis-check-rdb", "/data/dump.rdb")
+                inventory = redis_inventory()
                 switched = True
                 command(
                     *COMPOSE,
@@ -304,6 +434,13 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
                     "--wait-timeout",
                     "180",
                     "taxi-postgres",
+                    "taxi-redis",
+                )
+                inspect_redis(REDIS_CANDIDATE)
+                verify_redis_inventory(
+                    inventory,
+                    redis_inventory(),
+                    int(dt.datetime.now(dt.UTC).timestamp() * 1000),
                 )
                 if inspect_database() != CANDIDATE or data_fingerprint() != before:
                     raise ValueError(
@@ -325,6 +462,7 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
                 )
             except BaseException:
                 if switched:
+                    command(*COMPOSE, "stop", "-t", "60", *WRITERS)
                     command(
                         *COMPOSE,
                         "-f",
@@ -336,7 +474,13 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
                         "--wait-timeout",
                         "180",
                         "taxi-postgres",
+                        "taxi-redis",
                     )
+                    inspect_redis(REDIS_SOURCE)
+                    if inspect_database() != SOURCE:
+                        raise ValueError(
+                            "Verify database rollback before restarting writers"
+                        )
                 git("reset", "--keep", previous_sha)
                 command(*COMPOSE, "start", *WRITERS)
                 raise
@@ -347,6 +491,11 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
             "image_id": CANDIDATE,
             "previous_image_id": SOURCE,
             "data_volume": VOLUME,
+            "redis_data_volume": REDIS_VOLUME,
+            "redis_image_id": REDIS_CANDIDATE,
+            "redis_previous_image_id": REDIS_SOURCE,
+            "redis_inventory_verified": True,
+            "redis_keys_before": len(inventory),
             "application_fingerprint_sha256": before,
             "encrypted_backup_sha256": digest,
             "engine_bytes_unchanged": True,

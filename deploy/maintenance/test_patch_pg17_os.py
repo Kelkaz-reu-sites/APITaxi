@@ -12,16 +12,37 @@ import patch_pg17_os as patch
 
 class PatchGuards(unittest.TestCase):
     def test_compose_may_only_replace_image(self):
-        before = f"image: {patch.SOURCE}\nvolume: existing-data\n"
-        after = before.replace(patch.SOURCE, patch.CANDIDATE)
+        before = (
+            f"image: {patch.SOURCE}\nvolume: existing-data\nimage: redis:7.4-alpine\n"
+        )
+        after = before.replace(patch.SOURCE, patch.CANDIDATE).replace(
+            "redis:7.4-alpine", patch.REDIS_CANDIDATE
+        )
         patch.validate_compose(before, after)
         for invalid in (
             after.replace("existing-data", "new-data"),
             after + "extra: changed\n",
+            after.replace(patch.REDIS_CANDIDATE, "redis:latest"),
+            after.replace(patch.REDIS_CANDIDATE, patch.REDIS_SOURCE),
+            after.replace(patch.CANDIDATE, patch.SOURCE),
             before,
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 patch.validate_compose(before, invalid)
+
+    def test_redis_only_expired_keys_may_disappear(self):
+        before = {"stable": ("a", -1), "short": ("b", 50), "long": ("c", 100)}
+        after = {"stable": ("a", -1), "long": ("c", 100)}
+        patch.verify_redis_inventory(before, after, 50)
+        for invalid in (
+            {"long": ("c", 100)},
+            {"stable": ("a", -1)},
+            {**after, "long": ("d", 100)},
+            {**after, "long": ("c", 101)},
+            {**after, "extra": ("e", -1)},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                patch.verify_redis_inventory(before, invalid, 50)
 
     def test_ci_must_be_successful_exact_source_and_production_branch(self):
         run = {

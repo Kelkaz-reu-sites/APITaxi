@@ -1,5 +1,43 @@
 # PostgreSQL et TimescaleDB — migration réalisée et preuves
 
+## Correctifs système du 27 décembre 2026
+
+La revue des images actives compte 21 occurrences HIGH dans l’image PG17.
+Trois concernent glibc et 18 les bibliothèques liées aux trois outils Go.
+Le build conserve les sources des deux exporteurs et de yq, impose Go 1.27.5,
+x/net v0.64.0 et glibc au moins 2.35-0ubuntu3.19. Il vérifie les empreintes des
+moteurs et la lecture du contrôle CA sous le compte postgres.
+
+Les trois occurrences Redis concernent BusyBox. Le démarrage de httpd sous
+OpenRC décrit par [Alpine](https://security.alpinelinux.org/vuln/CVE-2026-140044)
+est absent du conteneur. Le correctif préventif passe les trois paquets à
+1.37.0-r15 sur Alpine 3.21. Le binaire Redis 7.4.11 reste identique.
+Construire `deploy/maintenance/Dockerfile.redis-os` depuis la racine du dépôt.
+Les deux images locales sont épinglées par identifiant dans Compose.
+
+### Procédure pour ce lot
+
+1. Préserver les images, construire et scanner les deux candidats, y compris
+   les avis sans correctif. Appliquer la [validation locale complète](#validation-locale-si-les-crédits-github-sont-épuisés)
+   au commit exact et installer son reçu avec les journaux.
+2. Sauvegarder la base complète, vérifier le chiffrement et la copie sur PC,
+   [publier le reçu](#preuve-pc-dune-sauvegarde-réelle). Restaurer dans un
+   conteneur sans réseau sur mémoire temporaire. Comparer les tables,
+   contraintes, index et extensions. La recette du 27 a retrouvé les
+   45 tables applicatives et les six extensions. Seule `stats_minute`
+   évoluait entre la sauvegarde et la comparaison en ligne.
+3. Vérifier un RDB avec `redis-check-rdb`, en conserver une copie chiffrée
+   sur le PC et la recharger sans réseau. Vérifier le retour PONG et les bases.
+4. Utiliser uniquement `patch_pg17_os.py` de ce commit avec les paramètres
+   de validation manuelle et de sauvegarde. Il exige l’absence de course active,
+   arrête les applications, vérifie les données figées, les deux volumes
+   existants, AOF et les empreintes des clés encore valides. Une différence
+   après la bascule déclenche le retour aux images précédentes. Les images
+   web, worker et beat restent inchangées. Le reçu attendu est
+   `/var/backups/rezo-taxi-core/dependency-patch-20261227/receipt.json`.
+5. Contrôler les cinq services, les connexions SQL/Redis de l’application,
+   les points d’entrée de REZO et le scan complet des images actives.
+
 ## Correctifs du 27 novembre 2026
 
 Les trois services applicatifs utilisent le verrou avec `dnspython 2.9.2`.

@@ -73,7 +73,7 @@ services:
   taxi-postgres:
     # Reviewed local immutable image. Apply only through the guarded migration;
     # a normal compose up would start the new empty volume before the restore.
-    image: sha256:43dd7b5273b3c4b2631de89a4df6202fdddc895746b164b927591d24c2856b27
+    image: sha256:fa555157421b9ac6473862a9972a3fc8ebfb11734b14e696fecbd2dc4bb946c1
     restart: unless-stopped
     environment:
       POSTGRES_DB: "${POSTGRES_DB:?Set POSTGRES_DB in the compose env file}"
@@ -90,7 +90,7 @@ services:
       start_period: 60s
 
   taxi-redis:
-    image: redis:7.4-alpine
+    image: sha256:d941dbfe10560bf1307e01c9236109648af11b4b20be2c2a74a7f5ee4d646659
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
     volumes:
