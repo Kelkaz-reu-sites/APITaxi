@@ -72,6 +72,10 @@ class OperatorMigrationProofTests(unittest.TestCase):
             if arguments[:2] == ["docker", "compose"]:
                 self.assertIn("rezo-taxi-validation-" + "a" * 12, arguments)
                 self.assertIn("/dev/null", arguments)
+            if name == "dependency_audit":
+                self.assertEqual(arguments[:3], ["uvx", "--python", "3.12"])
+                self.assertIn("--strict", arguments)
+                self.assertIn("--require-hashes", arguments)
             if name == "application_tests":
                 self.assertIn("--no-deps", arguments)
 

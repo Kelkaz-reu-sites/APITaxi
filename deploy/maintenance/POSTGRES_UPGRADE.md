@@ -19,7 +19,11 @@ Les deux images locales sont épinglées par identifiant dans Compose.
 
 1. Préserver les images, construire et scanner les deux candidats, y compris
    les avis sans correctif. Appliquer la [validation locale complète](#validation-locale-si-les-crédits-github-sont-épuisés)
-   au commit exact et installer son reçu avec les journaux.
+   au commit exact et installer son reçu avec les journaux. L’audit du verrou
+   lance explicitement Python 3.12 comme en CI. Le Python 3.14 choisi par
+   défaut sur le PC tentait de compiler psycopg2. Vérifier le producteur de
+   validation dans le commit cible et celui de la copie dans le commit actif.
+   Extraire l’installateur et son module cutover_postgres du même commit cible.
 2. Sauvegarder la base complète, vérifier le chiffrement et la copie sur PC,
    [publier le reçu](#preuve-pc-dune-sauvegarde-réelle). Restaurer dans un
    conteneur sans réseau sur mémoire temporaire. Comparer les tables,

@@ -298,6 +298,7 @@ class CutoverGuards(unittest.TestCase):
             for change, valid in (
                 ({}, True),
                 ({"github_status": "success"}, False),
+                ({"producer_sha256": "b" * 64}, False),
                 ({"source_checkout_sha": "b" * 40}, False),
                 ({"checks": rows[:-1]}, False),
                 ({"checks": [dict(rows[0], exit_code=1), *rows[1:]]}, False),
@@ -306,11 +307,16 @@ class CutoverGuards(unittest.TestCase):
                 with (
                     self.subTest(change=change),
                     patch.object(CUTOVER, "CHECKOUT", root),
+                    patch.object(CUTOVER, "call", return_value=producer.read_bytes()) as read,
                     patch.object(CUTOVER, "protected_file"),
                 ):
                     if valid:
                         CUTOVER.verify_manual_validation(
                             path, CUTOVER.digest(path), "a" * 40
+                        )
+                        self.assertEqual(
+                            read.call_args.args[0][-1],
+                            "a" * 40 + ":deploy/maintenance/operator_migration_proof.py",
                         )
                     else:
                         with self.assertRaises(ValueError):

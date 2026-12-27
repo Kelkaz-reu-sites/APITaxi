@@ -303,13 +303,13 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
     # Linux protected_regular does not reject root's access in sticky /tmp.
     with Path("/tmp/rezo-production-deploy.lock").open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        validate_release(sha, ci_run, manual_proof, manual_digest)
         if git("diff", "--name-only", "HEAD"):
             raise ValueError("Tracked production changes require review")
         git("fetch", "origin", "rezo/internal-service-base")
         if git("rev-parse", "origin/rezo/internal-service-base") != sha:
             raise ValueError("The reviewed source is no longer the current branch head")
         git("merge-base", "--is-ancestor", "HEAD", sha)
+        validate_release(sha, ci_run, manual_proof, manual_digest)
         if Path(__file__).read_text().strip() != git(
             "show", f"{sha}:deploy/maintenance/patch_pg17_os.py"
         ):
@@ -322,6 +322,10 @@ def patch(sha, ci_run, backup, digest, manual_proof, manual_digest):
                     "docker-compose.production.yml",
                     "deploy/maintenance/Dockerfile.pg17-ca",
                     "deploy/maintenance/Dockerfile.redis-os",
+                    "deploy/maintenance/cutover_postgres.py",
+                    "deploy/maintenance/operator_migration_proof.py",
+                    "deploy/maintenance/test_cutover_guards.py",
+                    "deploy/maintenance/test_operator_migration_proof.py",
                     "deploy/maintenance/patch_pg17_os.py",
                     "deploy/maintenance/test_patch_pg17_os.py",
                 }

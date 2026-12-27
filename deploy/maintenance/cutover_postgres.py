@@ -198,9 +198,22 @@ def verify_manual_validation(
         CHECKOUT / ".github/workflows/rezo-taxi-core-ci.yml"
     ):
         raise ValueError("Workflow changed since the manual validation.")
-    if proof.get("producer_sha256") != digest(
-        CHECKOUT / "deploy/maintenance/operator_migration_proof.py"
-    ):
+    # The validation ran on the reviewed release. A PC backup, by contrast,
+    # was made with the currently installed producer and is checked separately.
+    if not re.fullmatch(r"[a-f0-9]{40}", checkout_sha):
+        raise ValueError("An exact source SHA is required")
+    producer = call(
+        [
+            "git",
+            "-c",
+            f"safe.directory={CHECKOUT}",
+            "-C",
+            str(CHECKOUT),
+            "show",
+            f"{checkout_sha}:deploy/maintenance/operator_migration_proof.py",
+        ]
+    )
+    if proof.get("producer_sha256") != hashlib.sha256(producer).hexdigest():
         raise ValueError("Manual validation producer changed.")
     images = proof.get("built_images")
     if (

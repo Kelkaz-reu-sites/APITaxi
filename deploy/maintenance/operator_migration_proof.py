@@ -169,6 +169,8 @@ def validation_commands(sha: str) -> list[tuple[str, list[str]]]:
         ],
         [
             "uvx",
+            "--python",
+            "3.12",
             "--from",
             "pip-audit==2.10.1",
             "pip-audit",
