@@ -191,7 +191,18 @@ def redis_inventory():
     if redis.call('DBSIZE') > 10000 then return redis.error_reply('too large') end
     local rows = {}
     for _, key in ipairs(redis.call('KEYS', '*')) do
-        local dump = redis.call('DUMP', key)
+        local dump
+        if redis.call('TYPE', key).ok == 'set' then
+            -- Redis can choose a different hash table order after AOF replay.
+            -- Sort fixed-width member digests so even binary values are unambiguous.
+            if redis.call('SCARD', key) > 10000 then return redis.error_reply('too large') end
+            local members = redis.call('SMEMBERS', key)
+            for i, member in ipairs(members) do members[i] = redis.sha1hex(member) end
+            table.sort(members)
+            dump = 'set:'..table.concat(members)
+        else
+            dump = redis.call('DUMP', key)
+        end
         if dump then
             local expiry = redis.call('PEXPIRETIME', key)
             table.insert(rows, redis.sha1hex(key)..':'..redis.sha1hex(dump)..':'..expiry)

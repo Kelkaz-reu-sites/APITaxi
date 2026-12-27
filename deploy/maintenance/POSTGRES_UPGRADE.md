@@ -32,6 +32,9 @@ Les deux images locales sont épinglées par identifiant dans Compose.
    évoluait entre la sauvegarde et la comparaison en ligne.
 3. Vérifier un RDB avec `redis-check-rdb`, en conserver une copie chiffrée
    sur le PC et la recharger sans réseau. Vérifier le retour PONG et les bases.
+   Rejouer aussi une copie du journal AOF sur mémoire temporaire. Un ensemble
+   Redis peut changer d’ordre de sérialisation au redémarrage. Comparer les
+   empreintes triées de ses membres, puis contrôler les échéances absolues.
 4. Utiliser uniquement `patch_pg17_os.py` de ce commit avec les paramètres
    de validation manuelle et de sauvegarde. Il exige l’absence de course active,
    arrête les applications, vérifie les données figées, les deux volumes
