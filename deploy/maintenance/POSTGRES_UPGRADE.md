@@ -1,5 +1,22 @@
 # PostgreSQL et TimescaleDB — migration réalisée et preuves
 
+## Sonde Redis du 27 décembre 2026
+
+Le changement de sonde seul conserve les images et les volumes. Aucune
+migration PostgreSQL n’est nécessaire. Exiger un `PONG` exact avec
+`redis-cli -e ping | grep -qx PONG`. Le délai de grâce de 90 secondes
+permet la relecture du journal. Vérifier la copie RDB et rejouer le journal
+en mémoire temporaire hors réseau avant de modifier le conteneur.
+
+Relever les identifiants des cinq services. Utiliser les contrôles
+`check_idle` et `inspect_redis` de `patch_pg17_os.py`. En l’absence de demande
+active, arrêter web, worker et beat, reconfirmer l’absence de course et relever
+l’inventaire Redis. Recréer uniquement `taxi-redis` avec Compose de production,
+`--no-deps --no-build --pull never --wait --wait-timeout 180`. Contrôler volume,
+image, PONG, AOF et inventaire hors expirations normales. En cas de problème,
+restaurer la définition précédente sur le même volume avant reprise. Redémarrer
+les trois services existants et contrôler les cinq états, SQL et Redis.
+
 ## Correctifs système du 27 décembre 2026
 
 La revue des images actives compte 21 occurrences HIGH dans l’image PG17.

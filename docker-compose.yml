@@ -39,7 +39,8 @@ services:
     volumes:
       - taxi-redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -e ping | grep -qx PONG"]
+      start_period: 90s
       interval: 10s
       timeout: 5s
       retries: 12

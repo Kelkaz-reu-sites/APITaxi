@@ -96,11 +96,11 @@ services:
     volumes:
       - taxi-redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD-SHELL", "redis-cli -e ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 5s
       retries: 5
-      start_period: 30s
+      start_period: 90s
 
   taxi-web:
     image: rezo-taxi-core-web:${REZO_TAXI_CORE_IMAGE_TAG:-local}
