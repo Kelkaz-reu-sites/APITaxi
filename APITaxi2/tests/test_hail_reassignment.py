@@ -45,6 +45,8 @@ def test_reassignment_creates_next_hail_and_skips_previous_taxi(app, moteur, ope
     app.config['FAKE_TAXI_ID'] = False
     ZUPCFactory()
     source_hail = _hail_waiting_for_reassignment(moteur, operateur)
+    source_hail.transition_log = [{'to_status': 'declined_by_taxi'}]
+    db.session.flush()
 
     next_taxi = TaxiFactory(added_by=operateur.user)
     next_description = _vehicle_description_for(next_taxi)
@@ -61,6 +63,8 @@ def test_reassignment_creates_next_hail_and_skips_previous_taxi(app, moteur, ope
     assert new_hail.taxi_id == next_taxi.id
     assert new_hail.status == 'received'
     assert new_hail.session_id == source_hail.session_id
+    source = moteur.client.get('/hails/' + source_hail.id).json['data'][0]
+    assert source['reassigned_to_hail_id'] == new_hail.id
     assert new_hail.transition_log[-1]['reason'] == 'reassignment_from_declined_by_taxi'
 
     next_description = db.session.get(VehicleDescription, next_description.id)

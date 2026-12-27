@@ -261,6 +261,10 @@ def reassign_after_driver_unavailable(hail_id):
         _log_result(result, source_status=source_hail.status)
         return result
 
+    previous_result = (source_hail.transition_log or [{}])[-1].get('reassigned_to_hail_id')
+    if previous_result:
+        return ReassignmentResult(False, 'active_hail_already_exists', source_hail.id, previous_result)
+
     active_hail = _active_session_hail(source_hail)
     if active_hail:
         result = ReassignmentResult(False, 'active_hail_already_exists', source_hail.id, active_hail.id)
@@ -295,6 +299,12 @@ def reassign_after_driver_unavailable(hail_id):
     new_hail = _create_reassignment_hail(source_hail, candidate)
     operator_request_args = _operator_request_args(new_hail, candidate.vehicle_description.added_by)
     new_hail_id = new_hail.id
+    # Persist the edge in the same commit as the successor. A session alone
+    # is not proof of reassignment (a new manual search may reuse it).
+    history = source_hail.transition_log or [{'to_status': source_status}]
+    source_hail.transition_log = [
+        *history[:-1], {**history[-1], 'reassigned_to_hail_id': new_hail_id},
+    ]
     taxi_id = candidate.taxi.id
     operator_id = candidate.vehicle_description.added_by_id
     db.session.commit()

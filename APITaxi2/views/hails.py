@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import json
+import re
 import time
 import uuid
 
@@ -363,7 +364,19 @@ def hails_details(hail_id):
     taxi_position = redis_backend.get_taxi(hail.taxi_id, hail.operateur.email)
 
     if request.method == 'GET':
-        return schema.dump({'data': [(hail, taxi_position, vehicle_description)]})
+        payload = schema.dump({'data': [(hail, taxi_position, vehicle_description)]})
+        # The passenger facade follows only this explicit link. Sessions can
+        # also group unrelated manual retries for the same phone number.
+        if current_user == hail.added_by or current_user.has_role('admin'):
+            event = (hail.transition_log or [{}])[-1]
+            if hail.status in hail_reassignment.DRIVER_REASSIGNABLE_STATUSES:
+                payload['data'][0]['reassigned_to_hail_id'] = event.get('reassigned_to_hail_id')
+                if not event.get('reassigned_to_hail_id') and hail.last_status_change:
+                    # The refusal commits before the dispatcher locks the session.
+                    payload['data'][0]['reassignment_pending'] = (
+                        datetime.now() - hail.last_status_change < timedelta(seconds=10)
+                    )
+        return payload
 
     params, errors = validate_schema(schema, request.json, partial=True)
     if errors:
@@ -629,6 +642,24 @@ def hails_create():
 
     args = params['data'][0]
 
+    # A trusted facade can reserve the passenger's reference before dispatch.
+    # Older callers keep the standard random ID.
+    ref = request.headers.get('X-Rezo-Hail-Id')
+    if ref:
+        if not re.fullmatch(r'rz_[a-f0-9]{32}', ref):
+            return make_error_json_response({'id': ['Invalid hail reference']})
+        db.session.execute(db.text('select pg_advisory_xact_lock(hashtext(:ref))'), {'ref': ref})
+        existing = Hail.query.filter_by(id=ref).one_or_none()
+        if existing:
+            if (existing.added_by_id != current_user.id or existing.customer_id != args['customer_id']
+                    or existing.fake_taxi_id != args['taxi_id']
+                    or existing.customer_lat != args['customer_lat'] or existing.customer_lon != args['customer_lon']
+                    or existing.customer_address != args['customer_address']):
+                return make_error_json_response({'id': ['Hail reference conflict']}, status_code=409)
+            # The passenger always refreshes detail after recovering a reference.
+            return {'data': [{'id': existing.id, 'status': existing.status,
+                              'session_id': str(existing.session_id)}]}, 200
+
     if current_app.config.get('FAKE_TAXI_ID'):
         real_taxi_id = redis_backend.get_real_taxi_id(current_user, args['taxi_id'])
     else:
@@ -782,7 +813,7 @@ def hails_create():
 
 
     hail = Hail(
-        id=_get_short_uuid(),
+        id=ref or _get_short_uuid(),
         creation_datetime=func.NOW(),
         taxi=taxi,
         status=None,

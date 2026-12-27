@@ -36,6 +36,8 @@ def test_position_is_hidden_until_the_customer_confirms(app, moteur, operateur):
     It is revealed only once the customer has committed to the ride, and only
     for the approach.
     """
+    # The per-status rollback below must not undo the operator and its roles.
+    db.session.commit()
     for status in ('received', 'received_by_taxi', 'accepted_by_taxi'):
         hail = _hail_with_position(app, moteur, operateur, status)
 

@@ -4,7 +4,9 @@ import time
 from flask import Blueprint, current_app, request
 import redis
 
-from APITaxi_models2 import db, Taxi, Vehicle, VehicleDescription
+from APITaxi_models2 import db, Hail, Taxi, VehicleDescription
+from APITaxi_models2.hail import HAIL_TERMINAL_STATUS
+from ..services.driver_position import current_device, owner_key, owns_position
 
 from .. import schemas
 from ..security import auth, current_user
@@ -42,7 +44,7 @@ def _update_redis(pipe, data, operator):
     now = int(time.time())
     taxi_id = data['taxi_id']
     # Hardcoded for backwards compatibility with the geotaxi worker
-    timestamp = now
+    timestamp = min(now, data.get('measured_at_ms', now * 1000) // 1000)
     # These fields are unused, fill them with whatever is expected
     status = 'free'  # light status, the actual status is read from VehicleDescription
     device = 'phone'
@@ -79,14 +81,14 @@ def _update_redis(pipe, data, operator):
         pipe,
         'ZADD',
         'timestamps',
-        {f"{taxi_id}:{operator}": now},
+        {f"{taxi_id}:{operator}": timestamp},
     )
     # ZADD timestamps_id (expired by clean_geoindex_timestamps)
     _run_redis_action(
         pipe,
         'ZADD',
         'timestamps_id',
-        {taxi_id: now},
+        {taxi_id: timestamp},
     )
 
 
@@ -142,12 +144,19 @@ def geotaxi_batch():
     positions = data['positions']
     requested_taxi_ids = dict((position['taxi_id'], position) for position in positions)
 
-    valid_taxi_ids = {id_ for id_, in db.session.query(Taxi.id).join(Vehicle).join(VehicleDescription).filter(
-        Taxi.id.in_(requested_taxi_ids),
-        # For taxis registered with several operators, filter on the description,
-        # not the Taxi.added_by
-        VehicleDescription.added_by == current_user
-    ).all()}
+    db.session.query(VehicleDescription.id).join(
+        Taxi, Taxi.vehicle_id == VehicleDescription.vehicle_id
+    ).filter(
+        Taxi.id.in_(requested_taxi_ids), VehicleDescription.added_by == current_user,
+    ).order_by(Taxi.id).with_for_update(of=VehicleDescription).all()
+    # Read assignments after the lock is held, including a concurrent boarding.
+    active_status = db.session.query(Hail.status).filter(
+        Hail.taxi_id == Taxi.id, ~Hail.status.in_(HAIL_TERMINAL_STATUS)
+    ).correlate(Taxi).limit(1).scalar_subquery()
+    statuses = dict(db.session.query(Taxi.id, active_status).select_from(Taxi).join(
+        VehicleDescription, VehicleDescription.vehicle_id == Taxi.vehicle_id
+    ).filter(Taxi.id.in_(requested_taxi_ids), VehicleDescription.added_by == current_user).all())
+    valid_taxi_ids = set(statuses)
 
     # Check all taxis are declared to us and belong to this operator
     unknown_taxi_ids = set(requested_taxi_ids) - valid_taxi_ids
@@ -159,10 +168,28 @@ def geotaxi_batch():
         # Reject the whole request if a taxi ID is invalid
         return make_error_json_response({'data': {0: {'positions': validation_errors}}})
 
+    device = current_device()
+    claim = device and request.headers.get('X-Rezo-Claim-Gps') == '1'
+    for taxi_id, position in requested_taxi_ids.items():
+        measured = position.get('measured_at_ms')
+        if measured is not None and not -5000 <= time.time() * 1000 - measured <= 30000:
+            return make_error_json_response({'position': ['Fresh GPS fix required']}, status_code=409)
+        owned = owns_position(taxi_id)
+        if (statuses[taxi_id] == 'customer_on_board'
+                or (claim and statuses[taxi_id] and not owned)
+                or (not claim and (owned is False or (device and not owned)))):
+            return make_error_json_response({'position': ['GPS not assigned to this device']}, status_code=409)
+        if measured is not None:
+            previous = current_app.redis.zscore('timestamps', f'{taxi_id}:{current_user.email}')
+            if previous is not None and measured // 1000 < previous:
+                return make_error_json_response({'position': ['Older GPS fix']}, status_code=409)
+
     # Record the new position
     # (we rejected the query on the slightest error, so the dict only contains valid data)
     pipe = current_app.redis.pipeline()
     for position in requested_taxi_ids.values():
+        if device:
+            pipe.set(owner_key(position['taxi_id']), device, ex=24 * 3600)
         _update_redis(pipe, position, current_user.email)
     pipe.execute()
 

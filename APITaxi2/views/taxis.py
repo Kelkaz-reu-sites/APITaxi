@@ -22,6 +22,7 @@ from APITaxi_models2 import (
     ZUPC,
 )
 from APITaxi_models2.stats import StatsSearches
+from ..services.driver_position import current_device, owns_position
 from APITaxi_models2.hail import HAIL_TERMINAL_STATUS
 
 from .. import activity_logs, debug, redis_backend, rezo_taxi_config, schemas
@@ -333,7 +334,13 @@ def taxis_details(taxi_id):
 
     # Dump data for GET requests
     if request.method == 'GET':
-        return schema.dump({'data': [(taxi, vehicle_description, location)]})
+        result = schema.dump({'data': [(taxi, vehicle_description, location)]})
+        if current_device():
+            result['data'][0]['owns_position'] = owns_position(taxi.id)
+            result['data'][0]['gps_fresh'] = bool(
+                redis_taxi and time.time() - redis_taxi.timestamp <= current_app.config['REZO_TAXI_GPS_FRESHNESS_SECONDS']
+            )
+        return result
 
     conditional_suspend = request.method == 'POST'
     if conditional_suspend:
@@ -345,6 +352,12 @@ def taxis_details(taxi_id):
         args = params.get('data', [{}])[0]
 
     if 'status' in args:
+        if conditional_suspend or args['status'] == 'free':
+            owned = owns_position(taxi.id)
+            if owned is False or (current_device() and not owned):
+                if conditional_suspend:
+                    return schema.dump({'data': [(taxi, vehicle_description, location)]})
+                return make_error_json_response({'status': ['GPS not assigned to this device']}, status_code=409)
         active_hail = db.session.query(Hail.id).filter(
             Hail.taxi_id == taxi.id,
             Hail.status.notin_(HAIL_TERMINAL_STATUS),

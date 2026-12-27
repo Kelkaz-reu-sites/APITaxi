@@ -889,7 +889,7 @@ class HailSchema(Schema):
             ret['taxi']['crowfly_distance'] = geodesic(
                 (taxi_position.lat, taxi_position.lon),
                 (hail.customer_lat, hail.customer_lon)
-            ).kilometers
+            ).meters
             ret['taxi']['last_update'] = taxi_position.timestamp
         else:
             ret['taxi']['crowfly_distance'] = None
@@ -1050,6 +1050,7 @@ class ListTownQueryStringSchema(Schema):
 
 class GeotaxiPositionSchema(PositionMixin, Schema):
     """Schema for a single unit of taxi coordinates."""
+    measured_at_ms = fields.Integer(required=False)
     taxi_id = fields.String(required=True)
 
 
